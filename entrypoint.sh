@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
 #  Open WebUI on HF Spaces, persisted to an HF Storage Bucket.
-#  Bucket layout:   <bucket>/openwebui/data/webui.db   (logins + all chats)
-#                   <bucket>/openwebui/data/uploads/   (file uploads)
+#  Bucket layout:   <bucket>/backup/webui.db    (logins + all chats)
+#                   <bucket>/backup/uploads/    (file uploads)
 #
 #  Boot:     restore data from the bucket if the disk is fresh
 #  Running:  consistent SQLite snapshot + sync every BACKUP_INTERVAL seconds
@@ -21,7 +21,7 @@ log() { printf '[persist] %s\n' "$*"; }
 
 # ---------- settings (override via Space variables if needed) ---------------
 HF_BUCKET="${HF_BUCKET:-johnwick3690/openwebui}"
-BUCKET_PREFIX="${BUCKET_PREFIX:-openwebui/data}"
+BUCKET_PREFIX="${BUCKET_PREFIX:-backup}"
 BUCKET_MOUNT="${BUCKET_MOUNT:-/bucket}"
 BACKUP_INTERVAL="${BACKUP_INTERVAL:-60}"
 DATA_DIR="${DATA_DIR:-/app/backend/data}"

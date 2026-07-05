@@ -1,87 +1,139 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  Boot sequence for Open WebUI on Hugging Face Spaces (public Space,
-#  private bucket):
-#    1. Verify all required secrets exist (fail fast, never print values)
-#    2. Build the Litestream config at runtime (secrets never live in repo)
-#    3. Restore webui.db (logins + chats) from the bucket if disk is fresh
-#    4. Run Open WebUI *under* Litestream -> every change streams to S3,
-#       with a final sync on shutdown/sleep/restart
+#  Open WebUI on HF Spaces, persisted to an HF Storage Bucket.
+#  Bucket layout:   <bucket>/openwebui/data/webui.db   (logins + all chats)
+#                   <bucket>/openwebui/data/uploads/   (file uploads)
+#
+#  Boot:     restore data from the bucket if the disk is fresh
+#  Running:  consistent SQLite snapshot + sync every BACKUP_INTERVAL seconds
+#  Shutdown: final backup so restarts/rebuilds/sleep lose nothing
+#
+#  Bucket access is auto-detected:
+#    1) mounted volume at $BUCKET_MOUNT  (Space volume mount — no token)
+#    2) `hf buckets sync` with HF_TOKEN  (just one secret)
 # ============================================================================
-set -euo pipefail
+set -uo pipefail
 
 log() { printf '[persist] %s\n' "$*"; }
 
-# ---------- 1. Required Space secrets (values are never echoed) ------------
-: "${S3_ACCESS_KEY_ID:?Missing Space secret S3_ACCESS_KEY_ID}"
-: "${S3_SECRET_ACCESS_KEY:?Missing Space secret S3_SECRET_ACCESS_KEY}"
-: "${S3_BUCKET_NAME:?Missing Space secret S3_BUCKET_NAME}"
-: "${S3_REGION_NAME:?Missing Space secret S3_REGION_NAME (e.g. us-east-1)}"
-: "${S3_ENDPOINT_URL:?Missing Space secret S3_ENDPOINT_URL (e.g. https://s3.us-east-1.amazonaws.com)}"
-: "${WEBUI_SECRET_KEY:?Missing Space secret WEBUI_SECRET_KEY - without a fixed key every restart logs everyone out}"
+# ---------- required secret -------------------------------------------------
+: "${WEBUI_SECRET_KEY:?Missing Space secret WEBUI_SECRET_KEY - any long random string. Without a fixed key every restart logs everyone out}"
 
-# ---------- 2. Bucket layout ------------------------------------------------
-#   s3://$S3_BUCKET_NAME/openwebui/data/webui.db/   <- database replica
-#   s3://$S3_BUCKET_NAME/openwebui/data/uploads/    <- file uploads (native S3)
+# ---------- settings (override via Space variables if needed) ---------------
+HF_BUCKET="${HF_BUCKET:-johnwick3690/openwebui}"
 BUCKET_PREFIX="${BUCKET_PREFIX:-openwebui/data}"
-DB_REPLICA_PATH="${BUCKET_PREFIX}/webui.db"
-export S3_KEY_PREFIX="${S3_KEY_PREFIX:-${BUCKET_PREFIX}/uploads}"
-
+BUCKET_MOUNT="${BUCKET_MOUNT:-/bucket}"
+BACKUP_INTERVAL="${BACKUP_INTERVAL:-60}"
 DATA_DIR="${DATA_DIR:-/app/backend/data}"
 DB_PATH="${DATA_DIR}/webui.db"
+REMOTE="hf://buckets/${HF_BUCKET}/${BUCKET_PREFIX}"
 mkdir -p "$DATA_DIR"
 
-# ---------- Litestream config, generated at runtime ------------------------
-LS_CONFIG=/tmp/litestream.yml
-{
-  echo "access-key-id: ${S3_ACCESS_KEY_ID}"
-  echo "secret-access-key: ${S3_SECRET_ACCESS_KEY}"
-  echo "dbs:"
-  echo "  - path: ${DB_PATH}"
-  echo "    replicas:"
-  echo "      - type: s3"
-  echo "        bucket: ${S3_BUCKET_NAME}"
-  echo "        path: ${DB_REPLICA_PATH}"
-  echo "        region: ${S3_REGION_NAME}"
-  echo "        endpoint: ${S3_ENDPOINT_URL}"
-  if [ "${S3_FORCE_PATH_STYLE:-false}" = "true" ]; then
-    echo "        force-path-style: true"
-  fi
-  echo "        sync-interval: 1s"
-  echo "        snapshot-interval: 6h"
-  echo "        retention: 72h"
-} > "$LS_CONFIG"
-chmod 600 "$LS_CONFIG"
+# ---------- pick a bucket backend -------------------------------------------
+BACKEND=""
+DEST="${BUCKET_MOUNT}/${BUCKET_PREFIX}"
+if [ -d "$BUCKET_MOUNT" ] && touch "${BUCKET_MOUNT}/.rw_probe" 2>/dev/null; then
+  rm -f "${BUCKET_MOUNT}/.rw_probe"
+  BACKEND="mount"
+  log "Bucket found mounted at ${BUCKET_MOUNT} (platform volume - no token needed)."
+elif [ -n "${HF_TOKEN:-}" ]; then
+  BACKEND="cli"
+  log "Using hf CLI sync to ${REMOTE} (auth via HF_TOKEN secret)."
+else
+  log "ERROR: I can't reach bucket ${HF_BUCKET}. Do ONE of these, then restart:"
+  log "  A) Add a Space secret HF_TOKEN = a Write token from hf.co/settings/tokens"
+  log "  B) Mount the bucket into this Space at ${BUCKET_MOUNT}:"
+  log "     hf spaces volumes set <user>/<space> -v hf://buckets/${HF_BUCKET}:${BUCKET_MOUNT}"
+  exit 1
+fi
 
-# ---------- Auto-harden a public Space -------------------------------------
-# If the admin account is seeded from secrets and you didn't explicitly set
-# ENABLE_SIGNUP, lock public sign-ups so strangers can't register.
+# ---------- consistent SQLite snapshot (safe while Open WebUI is writing) ---
+snapshot_db() {  # $1 = destination file
+  [ -f "$DB_PATH" ] || return 1
+  python3 - "$DB_PATH" "$1" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+dst.close(); src.close()
+PY
+}
+
+backup_once() {
+  if [ "$BACKEND" = "mount" ]; then
+    mkdir -p "$DEST/uploads" 2>/dev/null
+    if snapshot_db "$DEST/.webui.db.tmp" 2>/dev/null; then
+      mv -f "$DEST/.webui.db.tmp" "$DEST/webui.db" 2>/dev/null \
+        || { cp -f "$DEST/.webui.db.tmp" "$DEST/webui.db" && rm -f "$DEST/.webui.db.tmp"; }
+    fi
+    [ -d "$DATA_DIR/uploads" ] && cp -ru "$DATA_DIR/uploads/." "$DEST/uploads/" 2>/dev/null
+  else
+    local stage=/tmp/backup-stage
+    mkdir -p "$stage"
+    snapshot_db "$stage/webui.db" 2>/dev/null || return 0
+    hf buckets sync "$stage" "$REMOTE" >/dev/null 2>&1 \
+      || log "warn: database sync failed - will retry in ${BACKUP_INTERVAL}s"
+    [ -d "$DATA_DIR/uploads" ] \
+      && hf buckets sync "$DATA_DIR/uploads" "$REMOTE/uploads" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# ---------- restore on (re)start ---------------------------------------------
+if [ -f "$DB_PATH" ]; then
+  log "Local database found - keeping it (always newest). Backups resume."
+elif [ "$BACKEND" = "mount" ] && [ -f "$DEST/webui.db" ]; then
+  log "Fresh disk - restoring from mounted bucket ..."
+  cp -f "$DEST/webui.db" "$DB_PATH"
+  [ -d "$DEST/uploads" ] && mkdir -p "$DATA_DIR/uploads" \
+    && cp -ru "$DEST/uploads/." "$DATA_DIR/uploads/" 2>/dev/null
+  log "Restore complete - all logins and chats are back."
+elif [ "$BACKEND" = "cli" ]; then
+  log "Fresh disk - restoring from ${REMOTE} ..."
+  hf buckets sync "$REMOTE" "$DATA_DIR" >/dev/null 2>&1 || true
+  if [ -f "$DB_PATH" ]; then
+    log "Restore complete - all logins and chats are back."
+  else
+    log "No backup in bucket yet (first ever boot). Backups begin now."
+  fi
+else
+  log "No backup in bucket yet (first ever boot). Backups begin now."
+fi
+
+# ---------- auto-harden a public Space ---------------------------------------
 if [ -n "${WEBUI_ADMIN_EMAIL:-}" ] && [ -n "${WEBUI_ADMIN_PASSWORD:-}" ]; then
   if [ -z "${ENABLE_SIGNUP:-}" ]; then
     export ENABLE_SIGNUP=false
-    log "Admin is seeded from secrets -> public sign-ups disabled (ENABLE_SIGNUP=false)."
+    log "Admin is seeded from secrets -> public sign-ups disabled."
   fi
 else
-  log "NOTE: WEBUI_ADMIN_EMAIL/PASSWORD not set. First account to sign up becomes admin."
-  log "      Set them as secrets, or create your account fast and then set ENABLE_SIGNUP=false."
+  log "NOTE: WEBUI_ADMIN_EMAIL/PASSWORD secrets not set - first sign-up becomes admin."
 fi
 
-# ---------- 3. Restore on (re)start -----------------------------------------
-if [ -f "$DB_PATH" ]; then
-  # The local copy is always >= the bucket copy (single writer), never overwrite it.
-  log "Local database found -> keeping it (already newest). Replication resumes."
-else
-  log "Fresh disk detected -> restoring from s3://${S3_BUCKET_NAME}/${DB_REPLICA_PATH} ..."
-  litestream restore -if-replica-exists -config "$LS_CONFIG" "$DB_PATH"
-  if [ -f "$DB_PATH" ]; then
-    log "Restore complete -> all logins and chats are back."
-  else
-    log "No backup in bucket yet (first ever boot). Starting fresh; backups begin now."
-  fi
-fi
-
-# ---------- 4. Run Open WebUI under continuous replication ------------------
+# ---------- run Open WebUI + backup loop + graceful shutdown -----------------
 cd /app/backend
-log "Starting Open WebUI (uploads -> s3://${S3_BUCKET_NAME}/${S3_KEY_PREFIX})"
-log "Litestream: sync ~1s | snapshots 6h | retention 72h | final sync on shutdown."
-exec litestream replicate -config "$LS_CONFIG" -exec "bash start.sh"
+log "Starting Open WebUI. Backups: every ${BACKUP_INTERVAL}s + final sync on shutdown."
+bash start.sh &
+WEBUI_PID=$!
+
+( while :; do sleep "$BACKUP_INTERVAL"; backup_once; done ) &
+LOOP_PID=$!
+
+shutdown() {
+  log "Shutdown signal - saving to bucket ..."
+  backup_once
+  kill -TERM "$WEBUI_PID" 2>/dev/null
+  wait "$WEBUI_PID" 2>/dev/null
+  backup_once
+  kill "$LOOP_PID" 2>/dev/null
+  log "Final backup done. Bye."
+  exit 0
+}
+trap shutdown TERM INT
+
+wait "$WEBUI_PID"
+CODE=$?
+kill "$LOOP_PID" 2>/dev/null
+backup_once
+exit "$CODE"

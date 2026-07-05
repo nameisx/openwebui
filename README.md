@@ -6,103 +6,80 @@ colorTo: blue
 sdk: docker
 app_port: 8080
 pinned: false
-short_description: Stock Open WebUI with private S3 persistence
+short_description: Stock Open WebUI persisted to an HF Storage Bucket
 ---
 
-# Open WebUI — public Space, private bucket, nothing lost on restart
+# Open WebUI — public Space, private HF bucket, nothing lost on restart
 
-Stock Open WebUI (exact same login + chat UI), running on a **public** Hugging Face Space, with everything that matters living in your **private** bucket under `openwebui/data`:
+Stock Open WebUI (exact same login + chat UI) on a **public** Space, with everything that matters living in your **private** Hugging Face Storage Bucket `johnwick3690/openwebui`:
 
 ```
-s3://<your-bucket>/openwebui/data/webui.db/   ← database: users, passwords, sessions, ALL chats
-s3://<your-bucket>/openwebui/data/uploads/    ← file uploads (avatars, attachments)
+hf://buckets/johnwick3690/openwebui/openwebui/data/webui.db    ← users, passwords, ALL chats
+hf://buckets/johnwick3690/openwebui/openwebui/data/uploads/    ← file uploads
 ```
 
-How it stays robust: Space disks are wiped on every restart/rebuild, so [Litestream](https://litestream.io) runs alongside Open WebUI, streams every database change to the bucket about once per second, does a final sync on shutdown, and restores the whole database on boot before Open WebUI starts. Uploads never touch the disk long-term — Open WebUI writes them straight to the bucket via its native S3 storage. All credentials live only in **Settings → Variables and secrets**, never in this public repo.
+Note: HF Storage Buckets have **no S3 API** (it's on their roadmap, not live), so there are no S3 access keys — don't add any `S3_*` secrets, and delete them if you already did. This setup talks to the bucket the native HF way instead. Space disks are wiped on restart, so the entrypoint restores your data from the bucket on boot, takes a crash-safe SQLite snapshot + syncs it every 60 seconds while running, and does a final sync on shutdown.
 
-## Files in this repo (all 3 required, at repo root)
+## Files in this repo (all 3 at repo root)
 
 | File | Job |
 |---|---|
-| `Dockerfile` | Stock `ghcr.io/open-webui/open-webui` + Litestream binary + non-root (UID 1000) permissions |
-| `entrypoint.sh` | Checks secrets → restores DB from bucket → runs Open WebUI under replication |
-| `README.md` | This file — the frontmatter above configures the Space (Docker SDK, port 8080) |
+| `Dockerfile` | Stock Open WebUI image + the official `hf` CLI in an isolated venv |
+| `entrypoint.sh` | Restore from bucket → run Open WebUI → periodic + shutdown backups |
+| `README.md` | This file — the frontmatter above configures the Space (Docker, port 8080) |
 
-## Setup (once, ~5 minutes)
+## Setup
 
-**1. Bucket + keys.** Create a private bucket (AWS S3, or S3-compatible like Cloudflare R2 / Backblaze B2 / MinIO). Create an access key limited to just this bucket — minimal AWS IAM policy:
+**1. Upload the 3 files** to your Docker-SDK Space (replace the old ones — same names).
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    { "Effect": "Allow", "Action": ["s3:ListBucket"],
-      "Resource": "arn:aws:s3:::YOUR_BUCKET" },
-    { "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-      "Resource": "arn:aws:s3:::YOUR_BUCKET/openwebui/*" }
-  ]
-}
-```
+**2. Remove the old `S3_*` secrets** if present (they can't work with an HF bucket).
 
-(DeleteObject is required — Litestream prunes old snapshots, and Open WebUI deletes removed uploads.)
-
-**2. Create the Space.** New Space → SDK: **Docker** → visibility can be Public. Upload the 3 files.
-
-**3. Add secrets** in Space **Settings → Variables and secrets** (all as *secrets*, not variables):
+**3. Add these secrets** in Space **Settings → Variables and secrets**:
 
 | Secret | Value | Why |
 |---|---|---|
-| `S3_ACCESS_KEY_ID` | your key id | bucket auth (used by Litestream **and** Open WebUI) |
-| `S3_SECRET_ACCESS_KEY` | your secret key | bucket auth |
-| `S3_BUCKET_NAME` | e.g. `my-openwebui-bucket` | target bucket |
-| `S3_REGION_NAME` | e.g. `us-east-1` (R2: `auto`) | region |
-| `S3_ENDPOINT_URL` | e.g. `https://s3.us-east-1.amazonaws.com` | also R2/B2/MinIO endpoints work |
-| `WEBUI_SECRET_KEY` | output of `openssl rand -base64 32` | **critical** — fixed key = sessions survive restarts; without it everyone is logged out every reboot |
-| `WEBUI_ADMIN_EMAIL` | your login email | admin account auto-created on first boot, credentials hidden in secrets |
-| `WEBUI_ADMIN_PASSWORD` | strong password | seeds the admin account (first boot only) |
-| `OPENAI_API_KEY` | your model provider key | so chat works; key stays hidden while Space is public |
-| `OPENAI_API_BASE_URL` | optional, for OpenRouter/Groq/etc. | any OpenAI-compatible API |
+| `HF_TOKEN` | a **Write** token from [hf.co/settings/tokens](https://huggingface.co/settings/tokens) → *Create new token* | lets the Space read/write your private bucket |
+| `WEBUI_SECRET_KEY` | any long random string (40+ chars) | **critical** — fixed key = you stay logged in across restarts |
+| `WEBUI_ADMIN_EMAIL` | your login email | admin auto-created on first boot, hidden in secrets |
+| `WEBUI_ADMIN_PASSWORD` | strong password | seeds the admin (first boot only; sign-ups auto-lock) |
+| `OPENAI_API_KEY` | your model provider key | so chat works; hidden while the Space is public |
+| `OPENAI_API_BASE_URL` | optional (OpenRouter/Groq/etc.) | any OpenAI-compatible API |
 
-Optional variables: `S3_FORCE_PATH_STYLE=true` (MinIO and some S3-compatibles), `BUCKET_PREFIX` (defaults to `openwebui/data`), `WEBUI_ADMIN_NAME`, `ENABLE_SIGNUP` (auto-set to `false` when admin secrets are present — the public Space shows only the login page and nobody else can register; flip to `true` if you want open sign-ups, new users still land as "pending" until you approve them).
+That's it — the Space restarts when you save secrets, and it goes live.
 
-**4.** The Space builds and starts. Log in with your admin email/password. Done.
+**Optional upgrade — mount the bucket instead of using a token.** Spaces can mount a bucket as a read-write volume, managed by the platform. If a volume is mounted at `/bucket`, the script detects it automatically, prefers it, and `HF_TOKEN` is no longer needed for storage. From any machine with the `hf` CLI (`pip install -U "huggingface_hub[cli]"`, then `hf auth login`):
+
+```bash
+hf spaces volumes set johnwick3690/YOUR-SPACE-NAME -v hf://buckets/johnwick3690/openwebui:/bucket
+```
+
+Optional variables: `HF_BUCKET` (default `johnwick3690/openwebui`), `BUCKET_PREFIX` (default `openwebui/data`), `BUCKET_MOUNT` (default `/bucket`), `BACKUP_INTERVAL` seconds (default `60`), `ENABLE_SIGNUP` (auto-`false` when admin secrets exist).
 
 ## What happens on every kind of restart ✔
 
 | Event | What the setup does |
 |---|---|
-| **Restart Space** | Final DB sync on shutdown → boot → local disk kept if present (always newest), else restored from bucket → you're still logged in |
-| **Factory rebuild** (= how you **update** Open WebUI, pulls latest image) | Fresh disk → full restore from bucket → same users, same chats, new Open WebUI version |
-| **Sleep → wake** (free Spaces pause when idle) | Same as restart — Litestream flushes before pause, restores/resumes on wake |
-| **Crash / hardware move** | Worst case you lose ~the last second of writes; everything else restores automatically |
-| **First ever boot** | Bucket empty → starts fresh, creates admin from secrets, backups begin immediately |
+| **Restart Space** | Final sync on shutdown → boot → local disk kept if present, else restored from bucket → still logged in |
+| **Factory rebuild** (= how you **update** Open WebUI) | Fresh disk → full restore from bucket → same users + chats, newest Open WebUI |
+| **Sleep → wake** (free Spaces pause when idle) | Final sync before pause, restore/resume on wake |
+| **Hard crash** | Worst case loses the last ≤ 60s of chat (BACKUP_INTERVAL); everything else restores |
+| **First ever boot** | Bucket prefix empty → starts fresh, creates admin from secrets, backups begin |
 
-To **update** Open WebUI later: Space **Settings → Factory rebuild**. That's it — data comes back from the bucket. For fully reproducible builds, pin a version in the Dockerfile (`ARG OPENWEBUI_TAG=v0.6.x`) instead of `main`.
+To **update** Open WebUI later: **Settings → Factory rebuild**. Data comes back from the bucket. Pin `ARG OPENWEBUI_TAG=v0.x.y` in the Dockerfile if you want reproducible builds instead of latest.
 
 ## Verify it's working (2 minutes)
 
-1. Open **Logs → Container**: you should see `[persist]` lines (`Fresh disk detected…` / `No backup in bucket yet` on first boot) followed by Litestream `replicating to: name="s3"` and the Open WebUI banner.
-2. Log in, send a test chat.
-3. Check the bucket: objects appear under `openwebui/data/webui.db/generations/…`.
-4. **Settings → Factory rebuild**. After it's up: logs show `Restore complete`, your login still works, the test chat is there.
+1. **Logs → Container**: look for `[persist]` lines — backend detection, then `No backup in bucket yet (first ever boot)` the first time.
+2. Log in with your admin email/password, send a test chat.
+3. Open your bucket page → **Files** tab: within ~1 minute you'll see `openwebui/data/webui.db` appear. That's your backup, visible in the browser.
+4. **Settings → Factory rebuild**. After it's up: logs show `Restore complete`, your login works, the test chat is there.
 
-If that round-trip passes, every future restart is covered.
-
-## Point-in-time recovery (bonus)
-
-Snapshots every 6h, 72h retention — deleted something by accident? From any machine with the same env vars:
-
-```bash
-litestream restore -timestamp 2026-07-03T15:00:00Z \
-  -o webui.db "s3://YOUR_BUCKET/openwebui/data/webui.db"
-```
-
-Then upload that `webui.db` back, or just inspect it locally.
+Pass that round-trip once and every future restart is covered.
 
 ## Notes & limits
 
-- **Run exactly one instance.** Two Spaces replicating to the same bucket path will corrupt the backup's restore chain. Duplicate the Space? Change `BUCKET_PREFIX`.
-- Chats, users, hashed passwords, API-key settings and UI config all live in `webui.db` → all replicated. RAG vector indexes are rebuilt from the (S3-stored) source files if you re-add them; they're not streamed.
-- Keys can be rotated anytime in Settings → secrets → Restart Space.
-- Nothing secret is baked into the image or this repo — safe to keep the Space public.
+- **Run exactly one Space** against `openwebui/data`. A second instance would overwrite the first's backups — duplicate the Space? Give it its own `BUCKET_PREFIX`.
+- The live database runs on fast local disk; only consistent snapshots go to the bucket (SQLite directly on network storage is slow and corruption-prone — this design avoids that).
+- Chats, users, hashed passwords, and settings all live in `webui.db` → all backed up. Uploads are backed up as plain files. RAG vector indexes are rebuilt if you re-add documents; they're not synced.
+- Rotate `HF_TOKEN` anytime in settings; the Space restarts and picks it up.
+- Nothing secret is in this repo or the image — safe to keep the Space public while the bucket stays private.
